@@ -24,9 +24,9 @@ SKIP_DIRS = {"about", "appendix", "en", "search"}
 def ollama_embed_batch(texts, model=EMBED_MODEL):
     import time
     inputs = [t[:4000] for t in texts]
-    for attempt in range(5):
+    for attempt in range(3):
         try:
-            with httpx.Client(timeout=300) as client:
+            with httpx.Client(timeout=120) as client:
                 resp = client.post(
                     f"{OLLAMA_URL}/api/embed",
                     json={"model": model, "input": inputs}
@@ -38,7 +38,7 @@ def ollama_embed_batch(texts, model=EMBED_MODEL):
                 return resp.json()["embeddings"]
         except Exception:
             time.sleep(3)
-    raise RuntimeError("Batch embedding failed after 5 attempts")
+    return []
 
 
 def parse_lawbook(raw):
@@ -145,18 +145,14 @@ def build_index():
     print(f"ChromaDB path: {DB_DIR}")
 
     client = chromadb.PersistentClient(path=str(DB_DIR))
-    try:
-        client.delete_collection("law_regulations")
-    except Exception:
-        pass
-
-    collection = client.create_collection(
+    collection = client.get_or_create_collection(
         name="law_regulations",
         metadata={"hnsw:space": "cosine"}
     )
 
     all_chunks = []
     doc_count = 0
+    skipped = 0
 
     for root, dirs, files in os.walk(LAW_DIR):
         dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
@@ -177,22 +173,43 @@ def build_index():
             if len(raw) < 200:
                 continue
 
+            content_hash = hashlib.md5(raw.encode()).hexdigest()
             law_name, body = parse_lawbook(raw)
             if not law_name:
                 law_name = fname.replace(".md", "")
+
+            # Skip if this law is already indexed with the same content hash
+            try:
+                existing = collection.get(
+                    where={"law": law_name}, include=["metadatas"], limit=1
+                )
+                if existing and existing.get("metadatas"):
+                    old_hash = existing["metadatas"][0].get("src_hash", "")
+                    if old_hash == content_hash:
+                        skipped += 1
+                        continue
+                    # Content changed — delete old chunks for this law
+                    old = collection.get(where={"law": law_name}, include=[])
+                    if old and old.get("ids"):
+                        collection.delete(ids=old["ids"])
+            except Exception:
+                pass
+
             body = clean_markdown(body)
 
             if not body.strip():
                 continue
 
             chunks = split_by_article(body, law_name, category)
+            for c in chunks:
+                c["src_hash"] = content_hash
             all_chunks.extend(chunks)
             doc_count += 1
 
             if doc_count % 200 == 0:
-                print(f"  Processed {doc_count} documents, {len(all_chunks)} chunks...")
+                print(f"  Processed {doc_count} documents ({skipped} skipped), {len(all_chunks)} chunks...")
 
-    print(f"\nTotal: {doc_count} documents, {len(all_chunks)} chunks")
+    print(f"\nTotal: {doc_count} new/changed documents, {skipped} skipped, {len(all_chunks)} chunks")
 
     chunk_idx = 0
     batch_size = 128
@@ -200,10 +217,16 @@ def build_index():
         batch = all_chunks[i:i + batch_size]
         texts = [c["content"] for c in batch]
         ids = [hashlib.md5(f"{chunk_idx+j}:{t[:50]}".encode()).hexdigest()[:24] for j, t in enumerate(texts)]
-        metadatas = [{"law": c["law"], "article": c["article"], "category": c["category"]} for c in batch]
+        metadatas = [{"law": c["law"], "article": c["article"], "category": c["category"],
+                      "src_hash": c.get("src_hash", "")} for c in batch]
 
-        print(f"  Embedding batch {i//batch_size + 1}/{(len(all_chunks)-1)//batch_size + 1}...")
+        print(f"  Embedding batch {i//batch_size + 1}/{(len(all_chunks)-1)//batch_size + 1}...", end=" ")
         embeddings = ollama_embed_batch(texts)
+        if not embeddings:
+            print("SKIPPED (embedding failed)")
+            chunk_idx += len(batch)
+            continue
+        print("OK")
 
         valid = [(t, e, mid, m) for t, e, mid, m in zip(texts, embeddings, ids, metadatas) if e is not None]
         if valid:

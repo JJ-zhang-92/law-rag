@@ -56,7 +56,9 @@ def extract_lawbook():
     # Merge: keep existing local files, add/overwrite from zip
     if LAWBOOK_DIR.exists():
         shutil.rmtree(LAWBOOK_DIR)
-    shutil.move(str(content_src), str(LAWBOOK_DIR))
+    LAWBOOK_DIR.mkdir(parents=True, exist_ok=True)
+    target_content = LAWBOOK_DIR / "content"
+    shutil.move(str(content_src), str(target_content))
 
     shutil.rmtree(EXTRACT_DIR)
     LAWBOOK_ZIP.unlink(missing_ok=True)

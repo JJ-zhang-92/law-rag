@@ -52,28 +52,44 @@ def request_with_retry(client, method, url, **kwargs):
 
 
 def get_new_laws(client, since_date):
-    """Fetch laws published after since_date from NPC database."""
+    """Fetch laws published after since_date from NPC database with pagination."""
     log(f"Checking for laws since {since_date}...")
 
-    # Try the sitemap/new laws API first
-    resp = request_with_retry(client, "POST", API_URL, json={
-        "type": "flfg",
-        "page": 1,
-        "size": 50,
-        "sort": "publishDate,desc",
-    }, headers=HEADERS, timeout=30)
-
     laws = []
-    if resp:
+    page = 1
+
+    while True:
+        resp = request_with_retry(client, "POST", API_URL, json={
+            "type": "flfg",
+            "page": page,
+            "size": 50,
+            "sort": "publishDate,desc",
+        }, headers=HEADERS, timeout=30)
+
+        if not resp:
+            break
+
         try:
             data = resp.json()
             items = data.get("result", {}).get("data", [])
+            if not items:
+                break
+
+            found_old = False
             for item in items:
                 pub_date = item.get("publish", "")
                 if pub_date and pub_date >= since_date:
                     laws.append(item)
+                else:
+                    found_old = True
+
+            if found_old or len(items) < 50:
+                break
+
+            page += 1
         except Exception as e:
-            log(f"API parse error: {e}")
+            log(f"API parse error on page {page}: {e}")
+            break
 
     if not laws:
         log("No new laws found via API, trying homepage parse...")
@@ -218,6 +234,21 @@ def save_law(title, publish_date, content, category):
 
     safe_name = title.replace("/", "-").replace("\\", "-")[:80]
     fname = f"{safe_name}.md"
+    fpath = target_dir / fname
+
+    # If file already exists, append publication year to differentiate versions
+    if fpath.exists():
+        year = publish_date[:4] if publish_date else "new"
+        fname = f"{safe_name}_{year}.md"
+        fpath = target_dir / fname
+
+    # In case even that exists, add a counter
+    counter = 2
+    orig_fpath = fpath
+    while fpath.exists():
+        fname = f"{safe_name}_{year}_v{counter}.md"
+        fpath = target_dir / fname
+        counter += 1
 
     frontmatter = f"""---
 title: {title}
@@ -227,11 +258,11 @@ categories:
 ---
 
 """
-    with open(target_dir / fname, "w", encoding="utf-8") as f:
+    with open(fpath, "w", encoding="utf-8") as f:
         f.write(frontmatter + content)
 
-    log(f"Saved: {category}/{fname}")
-    return target_dir / fname
+    log(f"Saved: {category}/{fpath.name}")
+    return fpath
 
 
 def crawl(since_date=None):
@@ -263,11 +294,6 @@ def crawl(since_date=None):
             title = law.get("title", "")
 
             if not law_id or not title:
-                continue
-
-            # Check if already exists locally
-            existing = list(LAW_DIR.rglob(f"*{law_id}*")) if LAW_DIR.exists() else []
-            if existing:
                 continue
 
             log(f"Fetching: {title}")
