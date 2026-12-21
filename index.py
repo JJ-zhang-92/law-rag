@@ -13,6 +13,8 @@ from pathlib import Path
 import httpx
 import chromadb
 
+from article_numbers import ARTICLE_HEADER
+
 LAW_DIR = Path(__file__).parent / "law-book" / "content"
 DB_DIR = Path(__file__).parent / "chroma_db"
 OLLAMA_URL = "http://localhost:11434"
@@ -71,7 +73,6 @@ def clean_markdown(text):
     return text.strip()
 
 
-_ART_RE = re.compile(r"(?m)^[ \t　]*(?:\*\*)?(第[一二三四五六七八九十百千万零\d]+条)(?:\*\*)?")
 _CHAP_RE = re.compile(r"(?m)^[ \t　]*(?:#{1,3}[ \t]*)?(第[一二三四五六七八九十百千万零\d]+[章编节])")
 
 
@@ -80,8 +81,8 @@ def split_by_article(text, law_name, category):
     chunks = []
 
     # 1) 优先按条切分：finditer 定位每个 "第X条" 起点，切片到下一条之前
-    matches = list(_ART_RE.finditer(text))
-    if len(matches) >= 2:
+    matches = list(ARTICLE_HEADER.finditer(text))
+    if matches:
         header = text[:matches[0].start()].strip()
         if len(header) > 30:
             chunks.append({"content": header, "article": "序言", "law": law_name, "category": category})
@@ -89,7 +90,7 @@ def split_by_article(text, law_name, category):
             start = m.start()
             end = matches[idx + 1].start() if idx + 1 < len(matches) else len(text)
             body = text[start:end].strip()
-            if len(body) > 8:
+            if text[m.end():end].strip():  # 只有目录标题时不生成正文块
                 chunks.append({
                     "content": body,
                     "article": m.group(1),          # 形如 "第五百六十三条"
