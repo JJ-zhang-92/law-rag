@@ -218,4 +218,4 @@ python update.py
 
 ## License
 
-MIT
+[MITNC-1.0 (MIT + NO CLAUDE)](LICENSE)
